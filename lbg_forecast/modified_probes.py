@@ -78,7 +78,7 @@ def weak_lensing_kernel(cosmo, pzs, z, ell):
     return constant_factor * radial_kernel
 
 
-def png_bias(cosmo, b, k, z, f_NL):
+def png_bias(cosmo, b, k, z, f_NL, p=1.0):
     """
     Scale-dependent bias due to local primordial non-Gaussianity
     Dalal et al. (2008), arXiv: 0710.4560
@@ -87,6 +87,7 @@ def png_bias(cosmo, b, k, z, f_NL):
     alpha = 2 c^2 k^2 T(k) D(z) / (3 Omega_m H0^2)
 
     b, k and z must broadcast together, k in h/Mpc
+    p = 1 for a universal mass function, p = 1.6 for recent mergers (quasars)
     """
     # Eisenstein & Hu transfer function, normalised to T(k->0) = 1
     T = tklib.Eisenstein_Hu(cosmo, k)
@@ -97,9 +98,7 @@ def png_bias(cosmo, b, k, z, f_NL):
     )
     Omega_m = cosmo.Omega_c + cosmo.Omega_b
     alpha = 2.0 * const.c**2 * k**2 * T * D / (3.0 * Omega_m * const.H0**2)
-    # universal mass function, p = 1
     delta_c = 1.686
-    p = 1.0
     return 2.0 * f_NL * (b - p) * delta_c / alpha
 
 
