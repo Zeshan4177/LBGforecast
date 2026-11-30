@@ -6,6 +6,8 @@ except ModuleNotFoundError:
     config = jax.config
 config.update("jax_enable_x64", True)
 
+import numpy as np
+import scipy.linalg
 import jax.numpy as jnp
 import jax_cosmo as jc
 from jax_cosmo import Cosmology
@@ -25,6 +27,71 @@ from lbg_forecast.angular_power import z_eff
 from lbg_forecast.modified_likelihood import gaussian_log_likelihood
 from lbg_forecast.modified_likelihood import marginalised_log_likelihood
 import lbg_forecast.utils as utils
+
+
+# Tracer order of the probes in cl_theory_CMB: u, g, r dropouts, then CMB lensing (k = kappa).
+# The C_ells follow jax_cosmo's ordering, (i, j) for i <= j, so the data vector is
+# [ncls, nell] flattened spectrum-major, and the data covariance uses the same layout.
+TRACERS = ("u", "g", "r", "k")
+CL_NAMES = tuple(TRACERS[i] + TRACERS[j]
+                 for i in range(len(TRACERS)) for j in range(i, len(TRACERS)))
+# ('uu', 'ug', 'ur', 'uk', 'gg', 'gr', 'gk', 'rr', 'rk', 'kk')
+
+# Named subsets of C_ells for the Fisher forecast (see select_cls)
+CL_SUBSETS = {
+    "all":        CL_NAMES,
+    "tracers":    ("uu", "ug", "ur", "gg", "gr", "rr"),    # galaxy clustering only
+    "cmb_cross":  ("uk", "gk", "rk"),                      # galaxy x CMB lensing only
+    "cmb":        ("uk", "gk", "rk", "kk"),                # cross + CMB lensing auto
+    "no_kk":      tuple(c for c in CL_NAMES if c != "kk"),
+    "autos":      ("uu", "gg", "rr", "kk"),
+    "gal_autos":  ("uu", "gg", "rr"),
+    "crosses":    tuple(c for c in CL_NAMES if c[0] != c[1]),
+    "gal_crosses": ("ug", "ur", "gr"),
+}
+
+
+def _cl_index(c):
+    """Index into CL_NAMES of one spectrum, given as an int or a name like 'gk' (order free)"""
+    if isinstance(c, (int, jnp.integer)) and not isinstance(c, bool):
+        if not 0 <= int(c) < len(CL_NAMES):
+            raise ValueError(f"C_ell index {c} out of range 0..{len(CL_NAMES) - 1}")
+        return int(c)
+    name = str(c).lower().replace("kappa", "k")
+    for pair in (name, name[::-1]):
+        if pair in CL_NAMES:
+            return CL_NAMES.index(pair)
+    raise ValueError(f"Unknown C_ell '{c}', options are {CL_NAMES} or subsets {tuple(CL_SUBSETS)}")
+
+
+def select_cls(cls=None):
+    """
+    Resolve a C_ell selection into sorted indices of CL_NAMES.
+
+    cls - None or "all" for every spectrum, a subset name from CL_SUBSETS
+          (e.g. "tracers", "cmb_cross"), or an iterable mixing spectrum names
+          ("ug", "gk", ...; 'k' is CMB lensing, tracer order doesn't matter),
+          integer indices into CL_NAMES, and subset names.
+    """
+    if cls is None:
+        cls = "all"
+    if isinstance(cls, (str, int, jnp.integer)):
+        cls = [cls]
+    idx = set()
+    for c in cls:
+        if isinstance(c, str) and c in CL_SUBSETS:
+            idx.update(CL_NAMES.index(n) for n in CL_SUBSETS[c])
+        else:
+            idx.add(_cl_index(c))
+    if not idx:
+        raise ValueError("Empty C_ell selection")
+    return sorted(idx)
+
+
+def cl_data_indices(cls, nell):
+    """Indices into the flattened [ncls * nell] data vector for the selected C_ells"""
+    idx = jnp.array(select_cls(cls))
+    return (idx[:, None] * nell + jnp.arange(nell)[None, :]).ravel()
 
 
 @jax.jit
@@ -360,64 +427,59 @@ class Likelihood:
         return marginalised_log_likelihood(c, t, C, P, T)
 
     
-    def fisher(self, params, red=1.0):
+    def _fisher(self, mu_fun, cov, params, cls=None):
+        """
+        F = J^T C^-1 J using only the selected C_ells (see select_cls).
+        The jacobian rows and the covariance sub-block are selected *before* inverting,
+        which is the correct Gaussian likelihood for the reduced data vector
+        (taking a sub-block of the full inverse covariance would not be).
+        """
+        return self._fisher_from_jac(param_jacobian(mu_fun, params), cov, cls)
 
-        inv_cov = jnp.linalg.inv(self.C)
-        mu_vec_fixed = partial(self.mu_vec, red=red)
-        dmudp = param_jacobian(mu_vec_fixed, params)
+    def _fisher_from_jac(self, dmudp, cov, cls=None):
+        # Done on the CPU: with several Likelihoods in memory the GPU has no room left to
+        # copy and factorise an [8000, 8000] covariance. cov is copied over one spectrum
+        # (block of rows) at a time, because np.asarray(cov) would keep a host copy alive.
+        nell = len(self._ell)
+        rows = np.asarray(cl_data_indices(cls, nell))
+        cov_sub = np.concatenate([np.asarray(cov[i * nell : (i + 1) * nell])[:, rows]
+                                  for i in select_cls(cls)])
+        dmudp = np.asarray(dmudp)[rows]
+        factor = scipy.linalg.cho_factor(cov_sub, overwrite_a=True)
+        return jnp.asarray(dmudp.T @ scipy.linalg.cho_solve(factor, dmudp))
 
-        F = dmudp.T@inv_cov@dmudp
+    def fisher_subsets(self, params, subsets, red=1.0, marg=True):
+        """
+        Fisher matrices for several C_ell selections, computing the (expensive)
+        jacobian only once. subsets is a dict {label: cls} or a list of cls (each
+        anything select_cls accepts). marg=True uses the N(z)-marginalised covariance Cm,
+        False the fixed N(z) covariance C. Returns {label: F}.
+        """
+        if not isinstance(subsets, dict):
+            subsets = {str(s): s for s in subsets}
+        dmudp = param_jacobian(partial(self.mu_vec, red=red), params)
+        cov = self.Cm if marg else self.C
+        return {label: self._fisher_from_jac(dmudp, cov, cls) for label, cls in subsets.items()}
 
-        return F
-    
-    def fisher_marg(self, params, red=1.0):
+    def fisher(self, params, red=1.0, cls=None):
+        """Fisher matrix with fixed N(z). cls selects the C_ells used, see select_cls"""
+        return self._fisher(partial(self.mu_vec, red=red), self.C, params, cls)
 
-        inv_cov = jnp.linalg.inv(self.Cm)
-        mu_vec_fixed = partial(self.mu_vec, red=red)
-        dmudp = param_jacobian(mu_vec_fixed, params)
+    def fisher_marg(self, params, red=1.0, cls=None):
+        """Fisher matrix with marginalised N(z). cls selects the C_ells used, see select_cls"""
+        return self._fisher(partial(self.mu_vec, red=red), self.Cm, params, cls)
 
-        F = dmudp.T@inv_cov@dmudp
+    def fisher_deriv(self, params, red=1.0, cls=None):
+        return self._fisher(partial(self.mu_vec_deriv, red=red), self.C, params, cls)
 
-        return F
-    
-    def fisher_deriv(self, params, red=1.0):
+    def fisher_marg_deriv(self, params, red=1.0, cls=None):
+        return self._fisher(partial(self.mu_vec_deriv, red=red), self.Cm, params, cls)
 
-        inv_cov = jnp.linalg.inv(self.C)
-        mu_vec_fixed = partial(self.mu_vec_deriv, red=red)
-        dmudp = param_jacobian(mu_vec_fixed, params)
+    def fisher_ww(self, params, red=1.0, cls=None):
+        return self._fisher(partial(self.mu_vec_ww, red=red), self.C, params, cls)
 
-        F = dmudp.T@inv_cov@dmudp
-
-        return F
-    
-    def fisher_marg_deriv(self, params, red=1.0):
-
-        inv_cov = jnp.linalg.inv(self.Cm)
-        mu_vec_fixed = partial(self.mu_vec_deriv, red=red)
-        dmudp = param_jacobian(mu_vec_fixed, params)
-
-        F = dmudp.T@inv_cov@dmudp
-
-        return F
-    
-    def fisher_ww(self, params, red=1.0):
-
-        inv_cov = jnp.linalg.inv(self.C)
-        mu_vec_fixed = partial(self.mu_vec_ww, red=red)
-        dmudp = param_jacobian(mu_vec_fixed, params)
-
-        F = dmudp.T@inv_cov@dmudp
-
-        return F
-    
-    def fisher_sig(self, params):
-
-        inv_cov = jnp.linalg.inv(self.C)
-        dmudp = param_jacobian(self.mu_vec_ww, params)
-
-        F = dmudp.T@inv_cov@dmudp
-
-        return F
+    def fisher_sig(self, params, cls=None):
+        return self._fisher(self.mu_vec_ww, self.C, params, cls)
 
     def plot_data_cls(self):
         """Plot mock data used for inference that was initalised with class"""
